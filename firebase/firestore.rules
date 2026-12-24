@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() {
+      return signed() && me().active == true &&
+        request.auth.token.email == me().phone + '@mangalram.example' &&
+        request.auth.token.auth_time >= me().get('validAfter',0);
+    }
+    function admin() { return active() && me().role == 'Admin'; }
+    function finance() { return active() && me().role in ['Admin','Treasurer']; }
+    function ownFlat(flat) { return active() && me().flatId == flat && flat != ''; }
+    function str(x, max) { return x is string && x.size() <= max; }
+    function nonempty(x,max) { return str(x,max) && x.size() > 0; }
+    function money(x) { return x is int && x > 0 && x <= 10000000000; }
+    function month(x) { return x is string && x.matches('20[0-9]{2}-(0[1-9]|1[0-2])'); }
+    function day(x) { return x is string && x.matches('20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'); }
+    function flatId(x) { return x is string && x.matches('[A-Z0-9-]{1,20}'); }
+    function reference(x) { return x is string && x.matches('[A-Z0-9]{6,40}'); }
+    function dateMonth(d) { return month(d.month) && day(d.date) && d.date.matches(d.month + '-[0-9]{2}'); }
+    function method(x) { return x in ['Cash','UPI','Bank']; }
+    function created(d) { return d.createdBy == request.auth.uid && d.createdAt == request.time; }
+    function linkedSummary(kind,id,m) {
+      let summary = getAfter(/databases/$(database)/documents/summaries/$(m)).data;
+      let link = getAfter(/databases/$(database)/documents/summaryLinks/$(m)).data;
+      return link.kind == kind && link.entryId == id && summary.lastEvent == link.event;
+    }
+    function profile(d) {
+      return d.keys().hasAll(['phone','name','role','flatId','active','createdAt','createdBy']) &&
+        d.keys().hasOnly(['phone','name','role','flatId','active','createdAt','createdBy','validAfter']) && d.get('validAfter',0) is int &&
+        d.phone is string && d.phone.matches('[6-9][0-9]{9}') &&
+        nonempty(d.name,100) && d.role in ['Admin','Treasurer','Resident'] &&
+        d.active is bool && (d.flatId == '' || (flatId(d.flatId) && exists(/databases/$(database)/documents/flats/$(d.flatId)))) &&
+        (d.role != 'Resident' || d.flatId != '');
+    }
+    match /users/{uid} {
+      allow get: if signed() && (uid == request.auth.uid || admin());
+      allow list: if admin();
+      allow create: if admin() && profile(request.resource.data) && created(request.resource.data);
+      allow update: if admin() && profile(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','role','flatId','active']) &&
+        (uid != request.auth.uid || (request.resource.data.role == 'Admin' && request.resource.data.active));
+      allow delete: if false;
+    }
+    match /flats/{id} {
+      function shape(d) {
+        return d.keys().hasOnly(['label','maintenance','startMonth','active','createdBy','createdAt']) &&
+          flatId(id) && nonempty(d.label,50) && money(d.maintenance) && month(d.startMonth) && d.active is bool;
+      }
+      allow read: if finance() || ownFlat(id);
+      allow create: if admin() && shape(request.resource.data) && created(request.resource.data);
+      allow update: if admin() && shape(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['label','maintenance','active']);
+      allow delete: if false;
+    }
+    match /dues/{id} {
+      function shape(d) {
+        return d.keys().hasOnly(['flatId','month','amount','createdBy','createdAt']) &&
+          flatId(d.flatId) && month(d.month) && money(d.amount) &&
+          id == d.flatId + '_' + d.month &&
+          get(/databases/$(database)/documents/flats/$(d.flatId)).data.active == true &&
+          get(/databases/$(database)/documents/flats/$(d.flatId)).data.maintenance == d.amount;
+      }
+      allow read: if finance() || ownFlat(resource.data.flatId);
+      allow create: if finance() && shape(request.resource.data) && created(request.resource.data);
+      allow update, delete: if false;
+    }
+    match /payments/{id} {
+      function linked(d) {
+        let r = getAfter(/databases/$(database)/documents/upiRequests/$(d.requestId)).data;
+        return r.status == 'Approved' && r.paymentId == id && r.amount == d.amount &&
+          r.flatId == d.flatId && r.reference == d.reference && d.method == 'UPI';
+      }
+      function shape(d) {
+        return d.keys().hasOnly(['flatId','amount','date','month','method','reference','note','requestId','createdBy','createdAt']) &&
+          flatId(d.flatId) && exists(/databases/$(database)/documents/flats/$(d.flatId)) &&
+          money(d.amount) && dateMonth(d) && method(d.method) && str(d.note,300) && str(d.reference,40) &&
+          str(d.requestId,180) && (d.method != 'UPI' || (reference(d.reference) && id == 'upi-' + d.reference)) &&
+          (d.requestId == '' || linked(d));
+      }
+      allow read: if finance() || ownFlat(resource.data.flatId);
+      allow create: if finance() && shape(request.resource.data) && created(request.resource.data) && linkedSummary('payments',id,request.resource.data.month);
+      allow update, delete: if false;
+    }
+    match /upiRequests/{id} {
+      function validNew(d) {
+        return d.keys().hasOnly(['flatId','amount','date','reference','status','createdBy','createdAt','paymentId','reviewedBy']) &&
+          ownFlat(d.flatId) && money(d.amount) && day(d.date) && reference(d.reference) &&
+          d.status == 'Pending' && d.paymentId == '' && d.reviewedBy == '' && created(d);
+      }
+      function approved(d) {
+        let p = getAfter(/databases/$(database)/documents/payments/$(d.paymentId)).data;
+        return d.paymentId == 'upi-' + resource.data.reference &&
+          p.requestId == id && p.flatId == resource.data.flatId &&
+          p.amount == resource.data.amount && p.reference == resource.data.reference && p.method == 'UPI';
+      }
+      allow read: if finance() || (active() && resource.data.createdBy == request.auth.uid);
+      allow create: if active() && validNew(request.resource.data);
+      allow update: if finance() && resource.data.status == 'Pending' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','paymentId','reviewedBy']) &&
+        request.resource.data.reviewedBy == request.auth.uid &&
+        ((request.resource.data.status == 'Rejected' && request.resource.data.paymentId == '') ||
+         (request.resource.data.status == 'Approved' && approved(request.resource.data)));
+      allow delete: if false;
+    }
+    match /expenses/{id} {
+      function shape(d) {
+        return d.keys().hasOnly(['amount','date','month','method','category','payee','note','reference','createdBy','createdAt']) &&
+          money(d.amount) && dateMonth(d) && method(d.method) && nonempty(d.category,100) &&
+          str(d.payee,100) && str(d.note,300) && str(d.reference,40);
+      }
+      allow read: if finance();
+      allow create: if finance() && shape(request.resource.data) && created(request.resource.data) && linkedSummary('expenses',id,request.resource.data.month);
+      allow update, delete: if false;
+    }
+    match /income/{id} {
+      function shape(d) {
+        return d.keys().hasOnly(['amount','date','month','method','category','note','reference','createdBy','createdAt']) &&
+          money(d.amount) && dateMonth(d) && method(d.method) && d.category in ['Other income','Opening balance'] &&
+          (d.category != 'Opening balance' || ((d.method == 'Cash' && id == 'opening-cash') || (d.method == 'Bank' && id == 'opening-bank'))) &&
+          str(d.note,300) && str(d.reference,40);
+      }
+      allow read: if finance();
+      allow create: if finance() && shape(request.resource.data) && created(request.resource.data) && linkedSummary('income',id,request.resource.data.month);
+      allow update, delete: if false;
+    }
+    match /summaries/{id} {
+      function total(d,k) { return d.get(k,0) is int && d.get(k,0) >= 0; }
+      function shape(d) {
+        return month(id) && d.month == id &&
+          d.lastEvent is string && d.lastEvent.matches('[a-f0-9]{32}') &&
+          d.keys().hasOnly(['month','lastEvent','maintenance','otherIncome','opening','expenses','cashIn','cashOut','bankIn','bankOut']) &&
+          total(d,'maintenance') && total(d,'otherIncome') && total(d,'opening') && total(d,'expenses') &&
+          total(d,'cashIn') && total(d,'cashOut') && total(d,'bankIn') && total(d,'bankOut') &&
+          d.get('maintenance',0)+d.get('otherIncome',0)+d.get('opening',0) == d.get('cashIn',0)+d.get('bankIn',0) &&
+          d.get('expenses',0) == d.get('cashOut',0)+d.get('bankOut',0);
+      }
+      function delta(prev,next,key,expected) {
+        return next.get(key,0) == prev.get(key,0) + expected;
+      }
+      function exactChange(prev,d) {
+        let link = getAfter(/databases/$(database)/documents/summaryLinks/$(id)).data;
+        let kind = link.kind;
+        let entryId = link.entryId;
+        let entry = getAfter(/databases/$(database)/documents/$(kind)/$(entryId)).data;
+        let a = entry.amount;
+        let expense = kind == 'expenses';
+        let opening = kind == 'income' && entry.category == 'Opening balance';
+        let cash = entry.method == 'Cash';
+        return d.lastEvent == link.event && !exists(/databases/$(database)/documents/$(kind)/$(entryId)) &&
+          entry.month == id && entry.createdBy == request.auth.uid && entry.createdAt == request.time && money(a) &&
+          delta(prev,d,'maintenance',kind == 'payments' ? a : 0) &&
+          delta(prev,d,'opening',opening ? a : 0) &&
+          delta(prev,d,'otherIncome',kind == 'income' && !opening ? a : 0) &&
+          delta(prev,d,'expenses',expense ? a : 0) &&
+          delta(prev,d,'cashIn',cash && !expense ? a : 0) &&
+          delta(prev,d,'cashOut',cash && expense ? a : 0) &&
+          delta(prev,d,'bankIn',!cash && !expense ? a : 0) &&
+          delta(prev,d,'bankOut',!cash && expense ? a : 0);
+      }
+      allow read: if active();
+      allow create: if finance() && shape(request.resource.data) && exactChange({},request.resource.data);
+      allow update: if finance() && shape(request.resource.data) && exactChange(resource.data,request.resource.data);
+      allow delete: if false;
+    }
+    match /summaryLinks/{id} {
+      function shape(d) {
+        return month(id) && d.keys().hasOnly(['event','kind','entryId']) &&
+          d.event is string && d.event.matches('[a-f0-9]{32}') && d.kind in ['payments','expenses','income'] &&
+          nonempty(d.entryId,180) && getAfter(/databases/$(database)/documents/summaries/$(id)).data.lastEvent == d.event;
+      }
+      allow read: if finance();
+      allow create: if finance() && shape(request.resource.data) && !exists(/databases/$(database)/documents/summaries/$(id));
+      allow update: if finance() && shape(request.resource.data) && request.resource.data.event != resource.data.event;
+      allow delete: if false;
+    }
+    match /categories/{id} {
+      function shape(d) { return d.keys().hasOnly(['name','tamil','createdBy','createdAt']) && nonempty(d.name,100) && nonempty(d.tamil,100); }
+      allow read: if finance();
+      allow create: if admin() && shape(request.resource.data) && created(request.resource.data);
+      allow update: if admin() && shape(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','tamil']);
+      allow delete: if false;
+    }
+    match /employees/{id} {
+      function shape(d) {
+        return d.keys().hasOnly(['name','type','salary','active','createdBy','createdAt']) &&
+          nonempty(d.name,100) && nonempty(d.type,100) && money(d.salary) && d.active is bool;
+      }
+      allow read: if finance();
+      allow create: if finance() && shape(request.resource.data) && created(request.resource.data);
+      allow update: if finance() && shape(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','type','salary','active']);
+      allow delete: if false;
+    }
+    match /settings/{id} {
+      function shape(d) {
+        return id == 'general' && d.keys().hasOnly(['upiId','payee','createdBy','createdAt']) &&
+          str(d.upiId,100) && (d.upiId == '' || d.upiId.matches('[A-Za-z0-9._-]+@[A-Za-z0-9.-]+')) && nonempty(d.payee,100);
+      }
+      allow read: if active() && id == 'general';
+      allow create: if admin() && shape(request.resource.data) && created(request.resource.data);
+      allow update: if admin() && shape(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upiId','payee']);
+      allow delete: if false;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
