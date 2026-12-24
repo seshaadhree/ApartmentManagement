@@ -1,28 +1,44 @@
+
 name: Build MangalRam Android APK
+
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+
 permissions:
   contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+
       - uses: actions/setup-java@v4
         with:
           distribution: microsoft
           java-version: '21'
+
       - name: Test ledger arithmetic
         run: dotnet run --project tests/LedgerTests/LedgerTests.csproj
+
       - name: Install MAUI Android
         run: dotnet workload install maui-android
+
       - name: Install Android dependencies
-        run: dotnet build MangalRam/MangalRam.csproj -t:InstallAndroidDependencies -f net10.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True
+        run: |
+          dotnet build MangalRam/MangalRam.csproj \
+            -t:InstallAndroidDependencies \
+            -f net10.0-android \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" \
+            -p:AcceptAndroidSDKLicenses=True
+
       - name: Optionally inject Firebase configuration
         env:
           FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
@@ -35,8 +51,21 @@ jobs:
               with open("MangalRam/Resources/Raw/firebase-config.json","w") as f:
                   json.dump({"projectId":p,"apiKey":k},f)
           PY
-      - name: Build debug APK
-        run: dotnet build MangalRam/MangalRam.csproj -f net10.0-android -c Debug -p:AndroidPackageFormats=apk
+
+      - name: Clean Android build
+        run: |
+          dotnet clean MangalRam/MangalRam.csproj \
+            -f net10.0-android \
+            -c Debug
+
+      - name: Build standalone debug APK
+        run: |
+          dotnet build MangalRam/MangalRam.csproj \
+            -f net10.0-android \
+            -c Debug \
+            -p:AndroidPackageFormats=apk \
+            -p:EmbedAssembliesIntoApk=true
+
       - name: Upload signed test APK
         uses: actions/upload-artifact@v4
         with:
