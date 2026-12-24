@@ -12,7 +12,7 @@ public sealed partial class MainPage : ContentPage
     private Func<Task>? current;
     private VerticalStackLayout content = new();
     private static readonly Color Teal=Color.FromArgb("#0F766E"), Dark=Color.FromArgb("#122F36"),
-        Muted=Color.FromArgb("#526A71"), Background=Color.FromArgb("#F1F6F5"), Line=Color.FromArgb("#DCE8E6"),
+        Muted=Color.FromArgb("#526A71"), PageBackground=Color.FromArgb("#F1F6F5"), Line=Color.FromArgb("#DCE8E6"),
         Red=Color.FromArgb("#B42318"), White=Colors.White;
     private bool Admin => me?.Str("role")=="Admin";
     private bool Finance => me?.Str("role") is "Admin" or "Treasurer";
@@ -25,7 +25,7 @@ public sealed partial class MainPage : ContentPage
     public MainPage()
     {
         service=new(db);
-        BackgroundColor=Background;
+        BackgroundColor=PageBackground;
         ShowLogin();
     }
     private Label Label(string text,double size=14,Color? color=null,bool bold=false)=>new()
@@ -70,7 +70,7 @@ public sealed partial class MainPage : ContentPage
         header.Add(Button(tamil?"EN":"தமிழ்",async()=>{tamil=!tamil;Preferences.Default.Set("tamil",tamil);if(current!=null)await current();},false),2);
         content=new VerticalStackLayout{Padding=new Thickness(16,16,16,24),Spacing=13};
         var scroll=new ScrollView{Content=content};
-        var root=new Grid{RowDefinitions={new(GridLength.Auto),new(GridLength.Star),new(GridLength.Auto)},BackgroundColor=Background};
+        var root=new Grid{RowDefinitions={new(GridLength.Auto),new(GridLength.Star),new(GridLength.Auto)},BackgroundColor=PageBackground};
         root.Add(header,0,0);root.Add(scroll,0,1);
         if(me!=null)
         {
@@ -94,7 +94,7 @@ public sealed partial class MainPage : ContentPage
     private Label Heading(string title)=>Label(title,23,Dark,true);
     private Label Caption(string text)=>Label(text,13,Muted);
     private void Empty(string text)=>Add(Card(Caption(text)));
-    private void Section(string text)=>Add(Label(text,17,Dark,true));
+    private Label Section(string text)=>Label(text,17,Dark,true);
     private Grid Grid2(View left,View right)
     {
         var g=new Grid{ColumnDefinitions={new(GridLength.Star),new(GridLength.Star)},ColumnSpacing=9};
@@ -242,7 +242,7 @@ public sealed partial class MainPage : ContentPage
     {
         var ds=await db.List("dues","flatId",flat);var ps=await db.List("payments","flatId",flat);
         Nav(T("Flat ledger","வீட்டு கணக்கு"),()=>FlatHistory(flat));
-        Add(Heading(T("Flat ","வீடு ")+flat));AddDueRows(ds,ps);Section(T("Payments","செலுத்திய தொகைகள்"));
+        Add(Heading(T("Flat ","வீடு ")+flat));AddDueRows(ds,ps);Add(Section(T("Payments","செலுத்திய தொகைகள்")));
         AddPayments(ps);
     }
     private void AddPayments(List<Doc> payments)
@@ -263,7 +263,7 @@ public sealed partial class MainPage : ContentPage
         var payments=await db.List("payments","flatId",MyFlat);
         var requests=await db.List("upiRequests","createdBy",db.Uid);
         Nav(T("My payments","என் வரவுகள்"),MyPaymentHistory);Add(Heading(T("Confirmed payments","உறுதியான வரவுகள்")));AddPayments(payments);
-        Section(T("UPI submissions","UPI சமர்ப்பிப்புகள்"));
+        Add(Section(T("UPI submissions","UPI சமர்ப்பிப்புகள்")));
         if(requests.Count==0)Empty(T("No UPI submissions yet.","UPI சமர்ப்பிப்புகள் இல்லை."));
         foreach(var r in requests.OrderByDescending(x=>x.Stamp("createdAt")))Add(Card(Label(Money(r.Num("amount"))+"  ·  "+Status(r.Str("status")),17,Dark,true),Caption(r.Str("date")+"  ·  "+r.Str("reference"))));
     }
